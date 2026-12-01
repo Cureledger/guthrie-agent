@@ -23,7 +23,7 @@ on:
       - "build/**"
 
 permissions:
-  contents: write # create/update the index-latest release
+  contents: read
 
 concurrency:
   group: build-pku-index
@@ -124,9 +124,38 @@ jobs:
           echo "---- meta.json ----"
           cat pku_index/meta.json
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: index
+          retention-days: 3
+          compression-level: 0 # already compressed
+          if-no-files-found: error
+          path: |
+            pku_index.tar.gz
+            build/raw/*.jsonl.gz
+            build/raw/fetched_ids.txt
+            build/raw/fetched_ids_pterin.txt
+            build/raw/fulltext_ids.txt
+            build/raw/fulltext_failed.txt
+
+  # The only job that may write to the repo, and it installs and runs nothing:
+  # the build above runs packages from PyPI over downloaded papers.
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create/update the index-latest release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: index
+
       - name: Publish index-latest release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           ASSETS="pku_index.tar.gz"
           # GitHub refuses an empty file ("Bad Content-Length"), and an empty
