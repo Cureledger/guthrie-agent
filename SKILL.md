@@ -66,7 +66,7 @@ is PKU-specific by design.
 The sidecar (`kernel.py`) is loaded into the kernel automatically. It needs the
 built index at `guthrie/pku_index/` (or set `GUTHRIE_INDEX_DIR`). If it is
 missing, rebuild with `guthrie/build/` (see [CORPUS.md](CORPUS.md)) or unpack the
-`pku_index_v0.tar.gz` artifact there. Requires `rank_bm25` and
+`pku_index_v0.tar.gz` artifact there. Requires `numpy` and
 `sentence-transformers` in the active environment.
 
 ```python

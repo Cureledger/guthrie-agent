@@ -110,6 +110,70 @@ def tokenize(text):
     return re.findall(r"[a-z0-9]+", text.lower())
 
 
+# A query is a question or a topic. What is searched is bounded here, whoever
+# the caller is.
+MAX_QUERY_CHARS = 2000
+MAX_QUERY_TERMS = 64
+
+
+def bm25_build(tokenized, k1=1.5, b=0.75, epsilon=0.25):
+    """An inverted BM25 index: {term: (document numbers, weights)}.
+
+    The scores are rank_bm25's BM25Okapi scores. Its own get_scores walks every
+    document in Python for every term of the query (35 ms a term on this
+    corpus), so one long query held the service for seconds. Here a term costs
+    only the documents it is in. `tokenized` is an iterable of token lists.
+    """
+    import math
+    import sys
+    from array import array
+    import numpy as np
+    docs, freqs, lengths = {}, {}, []
+    for d, tokens in enumerate(tokenized):
+        lengths.append(len(tokens))
+        tf = {}
+        for t in tokens:
+            tf[t] = tf.get(t, 0) + 1
+        for t, n in tf.items():
+            if t not in docs:
+                t = sys.intern(t)
+                docs[t], freqs[t] = array("i"), array("f")
+            docs[t].append(d)
+            freqs[t].append(n)
+    n_docs = len(lengths)
+    dl = np.asarray(lengths, dtype=np.float64)
+    avgdl = (dl.sum() / n_docs) if n_docs else 1.0
+    norm = k1 * (1 - b + b * dl / (avgdl or 1.0))
+    idf = {t: math.log(n_docs - len(v) + 0.5) - math.log(len(v) + 0.5)
+           for t, v in docs.items()}
+    # a term in more than half the documents: BM25Okapi's floor
+    floor = epsilon * (sum(idf.values()) / len(idf)) if idf else 0.0
+    postings = {}
+    for t in list(docs):
+        where = np.frombuffer(docs.pop(t), dtype=np.int32)
+        f = np.frombuffer(freqs.pop(t), dtype=np.float32).astype(np.float64)
+        w = (idf[t] if idf[t] >= 0 else floor) * (f * (k1 + 1) / (f + norm[where]))
+        postings[t] = (where, w.astype(np.float32))
+    return {"n_docs": n_docs, "postings": postings}
+
+
+def bm25_scores(bm25, tokens):
+    """Every document's BM25 score for the query. A repeated term counts as
+    often as it is repeated, but is looked up once; only the first
+    MAX_QUERY_TERMS different terms count."""
+    import numpy as np
+    counts = {}
+    for t in tokens:
+        if t in counts or len(counts) < MAX_QUERY_TERMS:
+            counts[t] = counts.get(t, 0) + 1
+    scores = np.zeros(bm25["n_docs"], dtype=np.float32)
+    for t, n in counts.items():
+        hit = bm25["postings"].get(t)
+        if hit is not None:
+            scores[hit[0]] += n * hit[1]
+    return scores
+
+
 def normalize_query(query):
     """Peel leading conversational filler and expand common PKU abbreviations.
 
@@ -151,7 +215,7 @@ def _load_index_locked(st):
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     os.environ.setdefault("HF_XET_DISABLE", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    import json, pickle, sqlite3
+    import json, sqlite3
     import numpy as np
     idx = index_dir()
     dbp = os.path.join(idx, "chunks.sqlite")
@@ -175,11 +239,11 @@ def _load_index_locked(st):
         # list sources want the paper's own title.
         r["paper_title"] = extra.get("paper_title") or r["title"]
     emb = np.load(os.path.join(idx, "embeddings.npy"))
-    with open(os.path.join(idx, "bm25.pkl"), "rb") as f:
-        tokenized = pickle.load(f)["tokenized"]
-    from rank_bm25 import BM25Okapi
+    # The lexical index is made from the passages themselves. (It used to be read
+    # from bm25.pkl: unpickling a downloaded file runs whatever code is in it.)
+    bm25 = bm25_build(tokenize(r["text"]) for r in rows)
     from sentence_transformers import SentenceTransformer
-    st.update(rows=rows, emb=emb, bm25=BM25Okapi(tokenized),
+    st.update(rows=rows, emb=emb, bm25=bm25,
               model=SentenceTransformer(EMBED_MODEL, device="cpu"),
               meta=json.load(open(os.path.join(idx, "meta.json"))),
               loaded=True)
@@ -215,8 +279,8 @@ def pku_search(query, k=8, source=None, alpha=0.5, slices=None):
     import numpy as np
     st = load_index()
     rows, emb, bm25, model = st["rows"], st["emb"], st["bm25"], st["model"]
-    query = normalize_query(query)
-    bm_scores = np.asarray(bm25.get_scores(tokenize(query)), dtype=np.float32)
+    query = normalize_query((query or "")[:MAX_QUERY_CHARS])
+    bm_scores = bm25_scores(bm25, tokenize(query))
     q_emb = model.encode([query], normalize_embeddings=True)[0].astype(np.float32)
     dense = emb @ q_emb  # cosine (rows are L2-normalized)
     fused = alpha * minmax(dense) + (1 - alpha) * minmax(bm_scores)
@@ -342,6 +406,30 @@ def pku_concerns():
             for t, n in sorted(counts.items(), key=lambda x: -x[1])]
 
 
+# How long a live Europe PMC call may take, in seconds.
+PAPER_TIMEOUT = 15
+
+
+def paper_query(ref):
+    """The Europe PMC query for one paper, or None when `ref` is not a PMID, a
+    PMC id or a DOI. Nothing else reaches the query, so a reference cannot
+    carry search syntax of its own."""
+    ref = str(ref).strip()
+    if ref.lower().startswith("pmid:"):
+        ref = ref[5:].strip()
+    for prefix in ("https://doi.org/", "http://doi.org/", "doi.org/", "doi:"):
+        if ref.lower().startswith(prefix):
+            ref = ref[len(prefix):].strip()
+            break
+    if re.fullmatch(r"[0-9]{1,9}", ref):
+        return f"EXT_ID:{ref} AND SRC:MED"
+    if re.fullmatch(r"pmc[0-9]{1,9}", ref, re.I):
+        return f"PMCID:{ref.upper()}"
+    if re.fullmatch(r'10\.[0-9]{4,9}/[^\s"\\]{1,150}', ref):
+        return f'DOI:"{ref}"'
+    return None
+
+
 def pku_paper(ref, max_chars=0):
     """Pull ONE paper into the session for discussion: full text when it is open
     access, otherwise the abstract. `ref` is a PMID ("12345678" or "PMID:12345678"),
@@ -353,24 +441,20 @@ def pku_paper(ref, max_chars=0):
     long papers. Raises nothing on a miss: full_text is False and sections [].
     """
     import json, urllib.parse, urllib.request
-    ref = str(ref).strip()
-    low = ref.lower()
-    if low.startswith("pmid:"):
-        ref = ref[5:].strip()
-    if low.startswith("pmc"):
-        q = f"PMCID:{ref.upper()}"
-    elif ref.isdigit():
-        q = f"EXT_ID:{ref} AND SRC:MED"
-    else:
-        q = f'DOI:"{ref}"'
+    q = paper_query(ref)
+    if q is None:
+        return {"pmid": None, "pmcid": None, "doi": None, "title": None, "year": None,
+                "journal": None, "abstract": None, "sections": [], "full_text": False,
+                "url": None, "citation": None,
+                "note": "not a PMID, a PMC id or a DOI"}
     url = f"{EPMC_REST}/search?" + urllib.parse.urlencode(
         {"query": q, "format": "json", "pageSize": 1, "resultType": "core"})
-    with urllib.request.urlopen(url, timeout=60) as r:
+    with urllib.request.urlopen(url, timeout=PAPER_TIMEOUT) as r:
         hits = json.load(r).get("resultList", {}).get("result", [])
     if not hits:
         return {"pmid": None, "pmcid": None, "doi": None, "title": None, "year": None,
                 "journal": None, "abstract": None, "sections": [], "full_text": False,
-                "url": None, "citation": None, "note": f"no Europe PMC record for {ref}"}
+                "url": None, "citation": None, "note": f"no Europe PMC record for {str(ref).strip()}"}
     h = hits[0]
     import html
     def _clean(t):  # Europe PMC 'core' fields carry escaped HTML (<i>, <h4>)
@@ -384,10 +468,14 @@ def pku_paper(ref, max_chars=0):
            "citation": f"PMID:{pmid}" if pmid else f"PMC:{pmcid}"}
     if h.get("inEPMC") == "Y" and pmcid:
         import sys
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "build"))
+        build = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build")
+        if build not in sys.path:
+            sys.path.insert(0, build)
         try:
             from fetch_fulltext import fetch_fulltext
-            doc = fetch_fulltext(pmcid)
+            # one try: the corpus build's four tries of 90 s would hold a
+            # request (and one of the service's threads) for six minutes
+            doc = fetch_fulltext(pmcid, retries=1, timeout=PAPER_TIMEOUT)
         except Exception as e:  # 500s happen for a few PMC ids; abstract still returned
             out["note"] = f"full text fetch failed: {e}"
             doc = None

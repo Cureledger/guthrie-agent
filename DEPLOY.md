@@ -14,8 +14,8 @@ to any agent, no key, under their own rate limit. The OpenAPI spec is at
 
 ## The index is built in CI, not committed
 
-The index (`chunks.sqlite`, `embeddings.npy`, `bm25.pkl`; 269 MB, 117 MB
-packed) is git-ignored.
+The index (`chunks.sqlite`, `embeddings.npy`) is git-ignored. The service makes
+its lexical (BM25) index from the passages when it loads.
 It is rebuilt from public sources (PubMed E-utilities and Europe PMC — no
 API key) by
 **`.github/workflows/build-index.yml`** and published as the **`index-latest`**

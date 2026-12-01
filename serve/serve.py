@@ -47,8 +47,10 @@ import contextlib
 import hmac
 import os
 import sys
+import threading
 import time
 from collections import deque
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -86,10 +88,22 @@ _rl_hits: deque = deque()
 
 # The retrieval routes are open to any agent. Their own counter, separate from
 # the members' answer allowance, so a crawler cannot starve the Phebe chat.
-# Retrieval is a CPU-bound in-memory search (a few ms); /api/paper also makes
-# one call to Europe PMC.
+# Retrieval is a CPU-bound in-memory search; /api/paper makes one or two calls
+# to Europe PMC.
 PUBLIC_RATE_LIMIT_MAX = int(os.environ.get("GUTHRIE_PUBLIC_RATE_LIMIT_PER_MIN", "240"))
 _public_hits: deque = deque()
+
+# The members' answers run on the same process and the same pool of threads, so
+# public callers may hold only a few of them at once, whatever the minute's
+# allowance: two searches running, six more waiting, and four papers.
+PUBLIC_WAIT_SECONDS = 5.0
+_search_places = threading.BoundedSemaphore(8)
+_search_running = threading.BoundedSemaphore(2)
+_paper_places = threading.BoundedSemaphore(4)
+
+# No request here is larger than a question. Uvicorn has no limit of its own, so
+# without this a body of any size was read into memory before it was refused.
+MAX_BODY_BYTES = 64 * 1024
 
 SERVICE_URL = os.environ.get("GUTHRIE_PUBLIC_URL", "https://guthrie-agent-production.up.railway.app").rstrip("/")
 REPO_URL = "https://github.com/Cureledger/guthrie-agent"
@@ -161,6 +175,46 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "P
 app.router.routes.append(Route("/mcp", mcp_app))
 
 
+class BodyLimit:
+    """Refuse a body over MAX_BODY_BYTES before anything reads it. The declared
+    length is checked first, then what actually arrives (a chunked body has no
+    declared length). The whole body is held here, at most MAX_BODY_BYTES."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        too_large = PlainTextResponse("Request body too large", status_code=413)
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared and (not declared.isdigit() or int(declared) > MAX_BODY_BYTES):
+            return await too_large(scope, receive, send)
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                return None  # the caller went away
+            body += message.get("body", b"")
+            if len(body) > MAX_BODY_BYTES:
+                return await too_large(scope, receive, send)
+            if not message.get("more_body"):
+                break
+        given = False
+
+        async def replay():
+            nonlocal given
+            if not given:
+                given = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.inner(scope, replay, send)
+
+
+app.add_middleware(BodyLimit)
+
+
 def require_token(authorization: str | None = Header(default=None)):
     if not API_TOKEN:
         raise HTTPException(status_code=503, detail="Not configured")
@@ -197,13 +251,16 @@ class AskBody(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
 
 
+Slice = Annotated[str, Field(max_length=32)]
+
+
 class SearchBody(BaseModel):
     query: str = Field(min_length=1, max_length=2000, description="A question or topic in plain words.")
     k: int = Field(default=8, ge=1, le=20, description="How many passages to return.")
     source: str | None = Field(default=None, max_length=64,
                                description="Restrict to one layer: literature (abstracts), fulltext (open-access paper sections), guideline_fulltext, or commons (PKU Commons documents).")
-    slices: list[str] | None = Field(default=None, max_length=8,
-                                     description="Restrict to corpus slices from /api/concerns, e.g. ['pku'] or ['pterin'].")
+    slices: list[Slice] | None = Field(default=None, max_length=8,
+                                       description="Restrict to corpus slices from /api/concerns, e.g. ['pku'] or ['pterin'].")
 
 
 class PaperBody(BaseModel):
@@ -283,17 +340,31 @@ def _answers():
 
 
 def _search(query, k=8, source=None, slices=None):
-    hits = kernel.pku_search(query, k=k, source=source, slices=slices)
+    if not _search_places.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Busy, try again shortly")
+    try:
+        if not _search_running.acquire(timeout=PUBLIC_WAIT_SECONDS):
+            raise HTTPException(status_code=503, detail="Busy, try again shortly")
+        try:
+            hits = kernel.pku_search(query, k=k, source=source, slices=slices)
+        finally:
+            _search_running.release()
+    finally:
+        _search_places.release()
     return [{"citation": h["citation"], "title": h["title"], "url": h["url"],
              "source": h["source"], "year": h["year"], "score": h["score"]}
             for h in hits]
 
 
 def _paper(ref, max_chars=60000):
+    if not _paper_places.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Busy, try again shortly")
     try:
         return kernel.pku_paper(ref, max_chars=max_chars)
     except Exception:  # Europe PMC unreachable
         raise HTTPException(status_code=502, detail="Paper lookup failed")
+    finally:
+        _paper_places.release()
 
 
 LLMS_TXT = f"""# Guthrie, the PKU research agent
@@ -390,7 +461,9 @@ def concerns(_=Depends(public_rate_limit)):
 # ---- MCP tools: the same retrieval, for agents that speak MCP ----------------
 
 @mcp.tool()
-def pku_search(query: str, k: int = 8, source: str | None = None, slices: list[str] | None = None) -> list[dict]:
+def pku_search(query: Annotated[str, Field(min_length=1, max_length=2000)], k: int = 8,
+               source: Annotated[str, Field(max_length=64)] | None = None,
+               slices: Annotated[list[Slice], Field(max_length=8)] | None = None) -> list[dict]:
     """Search the open PKU (phenylketonuria) literature. Returns up to k passages
     ranked by hybrid BM25 + dense score. Each hit has `citation` (a [PMID:...] or
     [Commons:...] label to cite), `title`, `url` (PubMed or source page), `source`
@@ -404,7 +477,7 @@ def pku_search(query: str, k: int = 8, source: str | None = None, slices: list[s
 
 
 @mcp.tool()
-def pku_paper(ref: str, max_chars: int = 60000) -> dict:
+def pku_paper(ref: Annotated[str, Field(min_length=1, max_length=200)], max_chars: int = 60000) -> dict:
     """Read one paper: the full text when it is open access, otherwise the
     abstract. `ref` is a PMID ("12345678" or "PMID:12345678"), a PMC id
     ("PMC1234567"), or a DOI. Returns {pmid, pmcid, doi, title, year, journal,

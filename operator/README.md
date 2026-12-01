@@ -46,7 +46,7 @@ All verified in testing:
 
 ```bash
 cd guthrie/operator
-pip install pyyaml anthropic            # plus the skill's rank_bm25 + sentence-transformers
+pip install pyyaml anthropic            # plus the skill's sentence-transformers + numpy
 export ANTHROPIC_API_KEY=sk-...
 export GUTHRIE_INDEX_DIR=$PWD/../pku_index
 

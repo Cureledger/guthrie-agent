@@ -14,7 +14,7 @@ COPY serve/serve.py ./serve.py
 # pku_paper() reads one paper's full text live with the corpus fetchers.
 COPY build/fetch_corpus.py build/fetch_fulltext.py ./build/
 
-# The ~40MB retrieval index (chunks.sqlite + embeddings.npy + bm25.pkl) is NOT
+# The ~40MB retrieval index (chunks.sqlite + embeddings.npy) is NOT
 # in git. It is rebuilt from public sources by .github/workflows/build-index.yml
 # and published as the `index-latest` GitHub Release asset; pull it in at build
 # time. Run that workflow ONCE (Actions -> "Build PKU index" -> Run workflow)
@@ -29,7 +29,6 @@ RUN tar xzf /tmp/idx.tgz -C /app \
     && rm /tmp/idx.tgz \
     && test -f /app/pku_index/chunks.sqlite \
     && test -f /app/pku_index/embeddings.npy \
-    && test -f /app/pku_index/bm25.pkl \
     && test -f /app/pku_index/meta.json
 
 # bake the MiniLM weights into the image so first request is fast + offline

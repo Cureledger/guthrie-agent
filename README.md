@@ -66,7 +66,7 @@ Phebe API (bearer token).
 
 ```bash
 # 1. environment
-python -m venv .venv && ./.venv/bin/pip install rank_bm25 sentence-transformers numpy
+python -m venv .venv && ./.venv/bin/pip install sentence-transformers numpy
 
 # 2. build the brain from source (about an hour the first time, no API key)
 python build/fetch_corpus.py                 # PubMed abstracts + metadata
