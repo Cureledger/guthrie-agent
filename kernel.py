@@ -281,7 +281,7 @@ def pku_search(query, k=8, source=None, alpha=0.5, slices=None):
     rows, emb, bm25, model = st["rows"], st["emb"], st["bm25"], st["model"]
     query = normalize_query((query or "")[:MAX_QUERY_CHARS])
     bm_scores = bm25_scores(bm25, tokenize(query))
-    q_emb = model.encode([query], normalize_embeddings=True)[0].astype(np.float32)
+    q_emb = model.encode([query], normalize_embeddings=True, show_progress_bar=False)[0].astype(np.float32)
     dense = emb @ q_emb  # cosine (rows are L2-normalized)
     fused = alpha * minmax(dense) + (1 - alpha) * minmax(bm_scores)
     out = []

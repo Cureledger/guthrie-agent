@@ -34,6 +34,9 @@ RUN tar xzf /tmp/idx.tgz -C /app \
 # bake the MiniLM weights into the image so first request is fast + offline
 ENV HF_HUB_DISABLE_XET=1 HF_XET_DISABLE=1 TOKENIZERS_PARALLELISM=false \
     GUTHRIE_INDEX_DIR=/app/pku_index
+# The maths libraries start a thread for every core they see, dozens here, and a
+# one-sentence embedding then spends its time on the threads: over a second.
+ENV OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 RUN python -c "from sentence_transformers import SentenceTransformer; \
     SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2', device='cpu')"
 
