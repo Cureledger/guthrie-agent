@@ -5,12 +5,11 @@ Reads the raw corpus (build/raw/*.jsonl), normalizes every document into
 provenance-carrying chunks, and builds a portable hybrid index:
 
   * dense:  sentence-transformers all-MiniLM-L6-v2 embeddings (CPU, no API key)
-  * lexical: BM25 (rank_bm25) over tokenized chunk text
+  * lexical: BM25, which kernel.py makes from the chunk text when it loads
 
 Persisted to guthrie/pku_index/ :
   chunks.sqlite   — one row per chunk (text + full provenance + citation id)
   embeddings.npy  — float32 [n_chunks, 384], row order == sqlite rowid-1
-  bm25.pkl        — tokenized corpus for BM25
   meta.json       — build stats, model name, version
 
 One command rebuilds from source. Everything downstream (kernel.py) only reads
@@ -23,17 +22,13 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("HF_XET_DISABLE", "1")
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
 
-import json, pickle, re, sqlite3, time
+import json, re, sqlite3, time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RAW = os.path.join(HERE, "raw")
 OUT = os.path.abspath(os.path.join(HERE, "..", "pku_index"))
 MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-
-_word = re.compile(r"[a-z0-9]+")
-def tokenize(text):
-    return _word.findall(text.lower())
 
 def literature_chunks(path, slice_name="pku", both=frozenset()):
     """One chunk per abstract (abstracts are already ~paragraph sized).
@@ -204,14 +199,6 @@ def main():
           c["text"], c["year"], c["journal"], c["url"], c["extra"])
          for i, c in enumerate(chunks)])
     con.commit(); con.close()
-
-    # --- BM25 lexical ---
-    from rank_bm25 import BM25Okapi
-    tokenized = [tokenize(c["text"]) for c in chunks]
-    bm25 = BM25Okapi(tokenized)
-    with open(os.path.join(OUT, "bm25.pkl"), "wb") as f:
-        pickle.dump({"tokenized": tokenized}, f)
-    print(f"BM25 built over {n} docs")
 
     # --- Dense embeddings ---
     from sentence_transformers import SentenceTransformer

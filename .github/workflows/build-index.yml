@@ -61,7 +61,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install build deps
-        run: pip install --no-cache-dir numpy "sentence-transformers>=2.7" "rank_bm25>=0.2.2"
+        run: pip install --no-cache-dir numpy "sentence-transformers>=2.7"
 
       - name: Restore accumulated corpus (from index-latest release)
         env:

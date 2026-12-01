@@ -145,8 +145,8 @@ def parse_jats(xml_bytes):
     return {"title": title, "sections": sections}
 
 
-def fetch_fulltext(pmcid):
-    return parse_jats(_get(f"{EPMC}/{pmcid}/fullTextXML"))
+def fetch_fulltext(pmcid, retries=4, timeout=90):
+    return parse_jats(_get(f"{EPMC}/{pmcid}/fullTextXML", retries=retries, timeout=timeout))
 
 
 def _universe_pmids(lit_path):
