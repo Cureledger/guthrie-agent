@@ -4,4 +4,4 @@ pydantic>=2.14.4
 anthropic>=2.14.0
 sentence-transformers>=6.3.0
 numpy>=2.5.5
-mcp>=2,<3
+mcp>=2.3.0,<3
